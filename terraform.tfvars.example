@@ -1,0 +1,5 @@
+folder_id = "<your-folder-id>"
+zone      = "ru-central1-d"
+prefix    = "vvot21-cw02"
+domain    = "files.vvot21.itiscl.ru"
+pub-key   = "~/.ssh/id_ed25519.pub"

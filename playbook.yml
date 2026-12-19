@@ -1,0 +1,236 @@
+---
+- name: Install Nextcloud 30 on Ubuntu 24.04
+  hosts: nextcloud
+  become: true
+  gather_facts: false
+
+  vars:
+    nextcloud_version: "30.0.17"
+    nextcloud_archive_url: "https://download.nextcloud.com/server/releases/nextcloud-{{ nextcloud_version }}.tar.bz2"
+    nextcloud_archive_path: "/var/cache/nextcloud-{{ nextcloud_version }}.tar.bz2"
+    nextcloud_archive_sha256: afa55728ed0a17257803d36373551f0fe429dd14abea410a24626e6ca424231b
+    nextcloud_root: /var/www/nextcloud
+    nextcloud_data: /var/www/nextcloud-data
+    nextcloud_db_name: nextcloud
+    nextcloud_db_user: nextcloud
+    nextcloud_admin_user: admin
+    nextcloud_db_password: "{{ lookup('ansible.builtin.env', 'NEXTCLOUD_DB_PASSWORD') }}"
+    nextcloud_admin_password: "{{ lookup('ansible.builtin.env', 'NEXTCLOUD_ADMIN_PASSWORD') }}"
+    nextcloud_settings:
+      - path: [trusted_domains, "0"]
+        value: "{{ inventory_hostname }}"
+      - path: [trusted_domains, "1"]
+        value: "{{ nextcloud_domain }}"
+      - path: [overwrite.cli.url]
+        value: "http://{{ nextcloud_domain }}"
+
+  pre_tasks:
+    - name: Wait for SSH and Python on the new VM
+      ansible.builtin.wait_for_connection:
+        timeout: 300
+
+    - name: Check whether Nextcloud is already installed
+      ansible.builtin.stat:
+        path: "{{ nextcloud_root }}/config/config.php"
+      register: nextcloud_config
+
+    - name: Require passwords for the first installation
+      ansible.builtin.assert:
+        that:
+          - nextcloud_db_password | length > 0
+          - nextcloud_admin_password | length > 0
+        fail_msg: Set NEXTCLOUD_DB_PASSWORD and NEXTCLOUD_ADMIN_PASSWORD before the initial installation.
+      when: not nextcloud_config.stat.exists
+
+  tasks:
+    - name: Install Apache, PostgreSQL, PHP 8.3 and dependencies
+      ansible.builtin.apt:
+        name:
+          - acl
+          - apache2
+          - bzip2
+          - ca-certificates
+          - libapache2-mod-php8.3
+          - php8.3-bcmath
+          - php8.3-cli
+          - php8.3-common
+          - php8.3-curl
+          - php8.3-gd
+          - php8.3-intl
+          - php8.3-mbstring
+          - php8.3-opcache
+          - php8.3-pgsql
+          - php8.3-xml
+          - php8.3-zip
+          - postgresql-16
+          - python3-psycopg2
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+        lock_timeout: 300
+
+    - name: Start Apache and PostgreSQL
+      ansible.builtin.service:
+        name: "{{ item }}"
+        state: started
+        enabled: true
+      loop:
+        - apache2
+        - postgresql
+
+    - name: Ensure the PostgreSQL login exists
+      community.postgresql.postgresql_user:
+        name: "{{ nextcloud_db_user }}"
+        password: "{{ nextcloud_db_password if not nextcloud_config.stat.exists else omit }}"
+        state: present
+      become_user: postgres
+      no_log: true
+
+    - name: Create the PostgreSQL database owned by the Nextcloud user
+      community.postgresql.postgresql_db:
+        name: "{{ nextcloud_db_name }}"
+        owner: "{{ nextcloud_db_user }}"
+        encoding: UTF8
+        state: present
+      become_user: postgres
+
+    - name: Download and extract the official release
+      when: not nextcloud_config.stat.exists
+      block:
+        - name: Download the verified Nextcloud release archive
+          ansible.builtin.get_url:
+            url: "{{ nextcloud_archive_url }}"
+            dest: "{{ nextcloud_archive_path }}"
+            checksum: "sha256:{{ nextcloud_archive_sha256 }}"
+            mode: "0644"
+            timeout: 120
+
+        - name: Extract Nextcloud into the web root
+          ansible.builtin.unarchive:
+            src: "{{ nextcloud_archive_path }}"
+            dest: /var/www
+            remote_src: true
+            owner: www-data
+            group: www-data
+
+    - name: Create the Nextcloud data directory outside the web root
+      ansible.builtin.file:
+        path: "{{ nextcloud_data }}"
+        state: directory
+        owner: www-data
+        group: www-data
+        mode: "0750"
+
+    - name: Configure PHP for Apache and the CLI
+      ansible.builtin.copy:
+        dest: "/etc/php/8.3/{{ item }}/conf.d/99-nextcloud.ini"
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          memory_limit = 512M
+          upload_max_filesize = 512M
+          post_max_size = 512M
+      loop:
+        - apache2
+        - cli
+      notify: Reload Apache
+
+    - name: Enable the required Apache modules
+      community.general.apache2_module:
+        name: "{{ item }}"
+        identifier: "{{ 'php_module' if item == 'php8.3' else omit }}"
+        state: present
+      loop:
+        - rewrite
+        - headers
+        - env
+        - dir
+        - mime
+        - php8.3
+      notify: Reload Apache
+
+    - name: Generate the Nextcloud Apache virtual host
+      ansible.builtin.template:
+        src: nextcloud.conf.j2
+        dest: /etc/apache2/sites-available/nextcloud.conf
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Reload Apache
+
+    - name: Enable the Nextcloud virtual host
+      ansible.builtin.file:
+        src: /etc/apache2/sites-available/nextcloud.conf
+        dest: /etc/apache2/sites-enabled/nextcloud.conf
+        state: link
+      notify: Reload Apache
+
+    - name: Disable the default Apache website
+      ansible.builtin.file:
+        path: /etc/apache2/sites-enabled/000-default.conf
+        state: absent
+      notify: Reload Apache
+
+    - name: Install Nextcloud from the command line
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/php8.3
+          - occ
+          - maintenance:install
+          - --database=pgsql
+          - --database-host=127.0.0.1
+          - "--database-name={{ nextcloud_db_name }}"
+          - "--database-user={{ nextcloud_db_user }}"
+          - "--database-pass={{ nextcloud_db_password }}"
+          - "--admin-user={{ nextcloud_admin_user }}"
+          - "--admin-pass={{ nextcloud_admin_password }}"
+          - "--data-dir={{ nextcloud_data }}"
+        chdir: "{{ nextcloud_root }}"
+        creates: "{{ nextcloud_root }}/config/config.php"
+        expand_argument_vars: false
+      become_user: www-data
+      when: not nextcloud_config.stat.exists
+      no_log: true
+
+    - name: Read the current Nextcloud domain settings
+      ansible.builtin.command:
+        argv: "{{ ['/usr/bin/php8.3', 'occ', 'config:system:get'] + item.path }}"
+        chdir: "{{ nextcloud_root }}"
+      loop: "{{ nextcloud_settings }}"
+      register: current_settings
+      changed_when: false
+      failed_when: current_settings.rc not in [0, 1]
+      become_user: www-data
+
+    - name: Set only the domain settings which differ
+      ansible.builtin.command:
+        argv: "{{ ['/usr/bin/php8.3', 'occ', 'config:system:set'] + item.item.path + ['--value=' ~ item.item.value] }}"
+        chdir: "{{ nextcloud_root }}"
+      loop: "{{ current_settings.results }}"
+      loop_control:
+        label: "{{ item.item.path | join(' ') }}"
+      when: item.rc != 0 or item.stdout != item.item.value
+      become_user: www-data
+
+    - name: Apply pending Apache configuration changes
+      ansible.builtin.meta: flush_handlers
+
+    - name: Check Nextcloud from both virtual host addresses
+      ansible.builtin.uri:
+        url: http://127.0.0.1/status.php
+        headers:
+          Host: "{{ item }}"
+        return_content: true
+        status_code: 200
+      loop:
+        - "{{ inventory_hostname }}"
+        - "{{ nextcloud_domain }}"
+      register: nextcloud_status
+      failed_when: not (nextcloud_status.json.installed | default(false)) or (nextcloud_status.json.maintenance | default(true))
+
+  handlers:
+    - name: Reload Apache
+      ansible.builtin.service:
+        name: apache2
+        state: reloaded
